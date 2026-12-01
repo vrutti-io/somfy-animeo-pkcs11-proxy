@@ -1,14 +1,18 @@
-cmake_minimum_required (VERSION 2.4)
-
-if(COMMAND cmake_policy)
-      cmake_policy(SET CMP0003 NEW)
-endif(COMMAND cmake_policy)
+cmake_minimum_required(VERSION 3.16)
 
 project (pkcs11 C)
+find_package(OpenSSL 3.0 REQUIRED)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-fstack-protector-strong -Wformat=2 -Werror=format-security)
+  add_compile_definitions($<$<CONFIG:Release>:_FORTIFY_SOURCE=2> $<$<CONFIG:RelWithDebInfo>:_FORTIFY_SOURCE=2>)
+  add_link_options(-Wl,-z,relro,-z,now)
+endif()
 
 set(PKCS11_PROXY_SRCS gck-rpc-module.c gck-rpc-message.c gck-rpc-util.c egg-buffer.c gck-rpc-tls-psk.c)
 set(PKCS11_DAEMON_SRCS egg-buffer.c gck-rpc-daemon-standalone.c gck-rpc-dispatch.c gck-rpc-message.c gck-rpc-util.c syscall-reporter.c syscall-names.h gck-rpc-tls-psk.c)
 
+include_directories(${CMAKE_CURRENT_BINARY_DIR})
 add_definitions(-Wall)
 add_library(pkcs11-proxy SHARED ${PKCS11_PROXY_SRCS})
 
@@ -33,13 +37,14 @@ if (WIN32)
   target_link_libraries (pkcs11-proxy ws2_32)
 endif (WIN32)
 
-target_link_libraries (pkcs11-proxy pthread ssl crypto)
-target_link_libraries (pkcs11-daemon dl pthread ssl crypto seccomp)
+target_link_libraries (pkcs11-proxy pthread OpenSSL::SSL OpenSSL::Crypto)
+target_link_libraries (pkcs11-daemon dl pthread OpenSSL::SSL OpenSSL::Crypto seccomp)
 
-install_targets (/lib pkcs11-proxy)
-install_targets (/bin pkcs11-daemon)
+install(TARGETS pkcs11-proxy LIBRARY DESTINATION lib RUNTIME DESTINATION lib)
+install(TARGETS pkcs11-daemon RUNTIME DESTINATION bin)
 
 add_custom_command(
-   OUTPUT syscall-names.h 
+   OUTPUT syscall-names.h
    COMMAND ${CMAKE_SOURCE_DIR}/mksyscalls.sh
-   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+   DEPENDS ${CMAKE_SOURCE_DIR}/mksyscalls.sh
+   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})

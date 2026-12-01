@@ -1,0 +1,7 @@
+*
+!CMakeLists.txt
+!*.c
+!*.h
+!mksyscalls.sh
+!pkcs11/
+!pkcs11/*.h
