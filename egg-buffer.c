@@ -151,13 +151,19 @@ int egg_buffer_reserve(EggBuffer * buffer, size_t len)
 	unsigned char *newbuf;
 	size_t newlen;
 
-	if (len < buffer->allocated_len)
+	if (len <= buffer->allocated_len)
 		return 1;
 
 	/* Calculate a new length, minimize number of buffer allocations */
+	if (len > PKCS11PROXY_MAX_MESSAGE) {
+		buffer->failures++;
+		return 0;
+	}
 	newlen = buffer->allocated_len * 2;
-	if (len > newlen)
-		newlen += len;
+	if (newlen < len)
+		newlen = len;
+	if (newlen > PKCS11PROXY_MAX_MESSAGE)
+		newlen = PKCS11PROXY_MAX_MESSAGE;
 
 	/* Memory owned elsewhere can't be reallocated */
 	if (!buffer->allocator) {
@@ -190,6 +196,10 @@ int egg_buffer_resize(EggBuffer * buffer, size_t len)
 unsigned char *egg_buffer_add_empty(EggBuffer * buffer, size_t len)
 {
 	size_t pos = buffer->len;
+	if (len > SIZE_MAX - pos) {
+		buffer->failures++;
+		return NULL;
+	}
 	if (!egg_buffer_reserve(buffer, buffer->len + len))
 		return NULL;
 	buffer->len += len;
@@ -198,10 +208,12 @@ unsigned char *egg_buffer_add_empty(EggBuffer * buffer, size_t len)
 
 int egg_buffer_append(EggBuffer * buffer, const unsigned char *val, size_t len)
 {
-	if (!egg_buffer_reserve(buffer, buffer->len + len))
-		return 0;	/* failures already incremented */
-	memcpy(buffer->buf + buffer->len, val, len);
-	buffer->len += len;
+	if (!len)
+		return 1;
+	unsigned char *dest = egg_buffer_add_empty(buffer, len);
+	if (!dest)
+		return 0;
+	memcpy(dest, val, len);
 	return 1;
 }
 
@@ -291,7 +303,7 @@ void egg_buffer_encode_uint32(unsigned char *buf, uint32_t val)
 
 uint32_t egg_buffer_decode_uint32(unsigned char *ptr)
 {
-	uint32_t val = ptr[0] << 24 | ptr[1] << 16 | ptr[2] << 8 | ptr[3];
+	uint32_t val = (uint32_t)ptr[0] << 24 | ptr[1] << 16 | ptr[2] << 8 | ptr[3];
 	return val;
 }
 
@@ -515,7 +527,10 @@ egg_buffer_get_stringv(EggBuffer * buffer, size_t offset, size_t * next_offset,
 		return 0;
 
 	/* Then that number of strings */
-	len = (n + 1) * sizeof(char *);
+	if (n > (buffer->len - offset) / sizeof(uint32_t) ||
+	    n >= SIZE_MAX / sizeof(char *))
+		return 0;
+	len = ((size_t)n + 1) * sizeof(char *);
 	*strv_ret = (char **)(allocator) (NULL, len);
 	if (!*strv_ret)
 		return 0;

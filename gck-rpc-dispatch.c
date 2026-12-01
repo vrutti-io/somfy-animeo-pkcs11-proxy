@@ -79,11 +79,12 @@ typedef struct _CallState {
 	GckRpcMessage *req;
 	GckRpcMessage *resp;
 	void *allocated;
+	size_t allocated_bytes;
 	uint64_t appid;
-	int call;
+	int waiting_for_slot;
 	int sock;
-        int (*read)(void *cs, unsigned char *,size_t);
-        int (*write)(void *cs, unsigned char *,size_t);
+        int (*read)(struct _CallState *, void *, size_t);
+        int (*write)(struct _CallState *, void *, size_t);
 	struct sockaddr_storage addr;
 	socklen_t addrlen;
 	/* XXX Maybe sessions should be a linked list instead, to remove the hard
@@ -154,6 +155,7 @@ static int call_init(CallState * cs)
 	if (!cs->req || !cs->resp) {
 		gck_rpc_message_free(cs->req);
 		gck_rpc_message_free(cs->resp);
+		cs->req = cs->resp = NULL;
 		return 0;
 	}
 
@@ -167,7 +169,8 @@ static void *call_alloc(CallState * cs, size_t length)
 
 	assert(cs);
 
-	if (length > 0x7fffffff)
+	if (length > PKCS11PROXY_MAX_MESSAGE - sizeof(void *) ||
+	    length + sizeof(void *) > PKCS11PROXY_MAX_MESSAGE - cs->allocated_bytes)
 		return NULL;
 
 	data = malloc(sizeof(void *) + length);
@@ -180,6 +183,7 @@ static void *call_alloc(CallState * cs, size_t length)
 	/* Store pointer to next allocated block at beginning */
 	*data = cs->allocated;
 	cs->allocated = data;
+	cs->allocated_bytes += sizeof(void *) + length;
 
 	/* Data starts after first pointer */
 	return (void *)(data + 1);
@@ -202,6 +206,7 @@ static void call_reset(CallState * cs)
 	}
 
 	cs->allocated = NULL;
+	cs->allocated_bytes = 0;
 	gck_rpc_message_reset(cs->req);
 	gck_rpc_message_reset(cs->resp);
 }
@@ -366,6 +371,8 @@ proto_read_ulong_buffer(CallState * cs, CK_ULONG_PTR * buffer,
 	if (!length)
 		return CKR_OK;
 
+	if (length > PKCS11PROXY_MAX_MESSAGE / sizeof(CK_ULONG))
+		return PARSE_ERROR;
 	*buffer = call_alloc(cs, length * sizeof(CK_ULONG));
 	if (!*buffer)
 		return CKR_DEVICE_MEMORY;
@@ -426,6 +433,8 @@ proto_read_attribute_buffer(CallState * cs, CK_ATTRIBUTE_PTR * result,
 		return PARSE_ERROR;
 
 	/* Allocate memory for the attribute structures */
+	if (n_attrs > PKCS11PROXY_MAX_MESSAGE / sizeof(CK_ATTRIBUTE))
+		return PARSE_ERROR;
 	attrs = call_alloc(cs, n_attrs * sizeof(CK_ATTRIBUTE));
 	if (!attrs)
 		return CKR_DEVICE_MEMORY;
@@ -498,6 +507,8 @@ proto_read_attribute_array(CallState * cs, CK_ATTRIBUTE_PTR * result,
 	}
 
 	/* Allocate memory for the attribute structures */
+	if (n_attrs > PKCS11PROXY_MAX_MESSAGE / sizeof(CK_ATTRIBUTE))
+		return PARSE_ERROR;
 	attrs = call_alloc(cs, n_attrs * sizeof(CK_ATTRIBUTE));
 	if (!attrs)
 		return CKR_DEVICE_MEMORY;
@@ -532,17 +543,25 @@ proto_read_attribute_array(CallState * cs, CK_ATTRIBUTE_PTR * result,
 				return PARSE_ERROR;
 			}
 
-			CK_ULONG a;
-
-			if (value == sizeof (uint64_t) &&
-			    value != sizeof (CK_ULONG) &&
-			    gck_rpc_has_ulong_parameter(attrs[i].type)) {
-
-				value = sizeof (CK_ULONG);
-				a = *(uint64_t *)data;
-				*(CK_ULONG *)data = a;
+			if (!data && value)
+				return PARSE_ERROR;
+			attrs[i].pValue = NULL;
+			if (data) {
+				/* Providers can cast attribute values to native types. */
+				attrs[i].pValue = call_alloc(cs, value);
+				if (!attrs[i].pValue)
+					return CKR_DEVICE_MEMORY;
+				if (value == sizeof(uint64_t) && value != sizeof(CK_ULONG) &&
+				    gck_rpc_has_ulong_parameter(attrs[i].type)) {
+					uint64_t wide;
+					memcpy(&wide, data, sizeof(wide));
+					CK_ULONG native = (CK_ULONG)wide;
+					value = sizeof(native);
+					memcpy(attrs[i].pValue, &native, value);
+				} else {
+					memcpy(attrs[i].pValue, data, value);
+				}
 			}
-			attrs[i].pValue = (CK_VOID_PTR) data;
 			attrs[i].ulValueLen = value;
 		} else {
 			attrs[i].pValue = NULL;
@@ -604,6 +623,9 @@ static CK_RV proto_read_space_string(CallState * cs, CK_UTF8CHAR_PTR * val, CK_U
 	    (&msg->buffer, msg->parsed, &msg->parsed, &data, &n_data))
 		return PARSE_ERROR;
 
+	if (n_data != length || !data)
+		return PARSE_ERROR;
+
 	/* Allocate a block of memory for it. */
 	*val = call_alloc(cs, n_data);
 	if (!*val)
@@ -639,6 +661,21 @@ static CK_RV proto_read_mechanism(CallState * cs, CK_MECHANISM_PTR mech)
 	    (&msg->buffer, msg->parsed, &msg->parsed, &data, &n_data))
 		return PARSE_ERROR;
 
+	if (gck_rpc_mechanism_has_no_parameters(value)) {
+		if (n_data)
+			return CKR_MECHANISM_PARAM_INVALID;
+	} else if (value == CKM_RSA_PKCS_PSS) {
+		/* PSS contains three native CK_ULONG values. Align provider input. */
+		if (!data || n_data != 3 * sizeof(CK_ULONG))
+			return CKR_MECHANISM_PARAM_INVALID;
+		void *params = call_alloc(cs, n_data);
+		if (!params)
+			return CKR_DEVICE_MEMORY;
+		memcpy(params, data, n_data);
+		data = params;
+	} else {
+		return CKR_MECHANISM_INVALID;
+	}
 	mech->mechanism = value;
 	mech->pParameter = (CK_VOID_PTR) data;
 	mech->ulParameterLen = n_data;
@@ -932,17 +969,15 @@ static CK_RV rpc_C_Finalize(CallState * cs)
 
                 next = ds->next;
 
-		if (c->appid != cs->appid)
+		if (!c->waiting_for_slot || c->appid != cs->appid)
 			continue ;
 		if (c->sock == cs->sock)
 			continue ;
-		if (c->req &&
-		    (c->req->call_id == GCK_RPC_CALL_C_WaitForSlotEvent)) {
+		{
 			gck_rpc_log("Sending interuption signal to %i\n",
                                     c->sock);
 			if (c->sock != -1)
-				if (shutdown(c->sock, SHUT_RDWR) == 0)
-					c->sock = -1;
+				shutdown(c->sock, SHUT_RDWR);
 			//pthread_kill(ds->thread, SIGINT);
 		}
 	}
@@ -1062,7 +1097,13 @@ static CK_RV rpc_C_WaitForSlotEvent(CallState * cs)
 
 	BEGIN_CALL(C_WaitForSlotEvent);
 	IN_ULONG(flags);
+	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
+	cs->waiting_for_slot = 1;
+	pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 	PROCESS_CALL((flags, &slot_id, NULL));
+	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
+	cs->waiting_for_slot = 0;
+	pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 	slot_id = CK_GNOME_APPARTMENT_SLOT(slot_id);
 	OUT_ULONG(slot_id);
 	END_CALL;
@@ -1092,6 +1133,7 @@ static CK_RV rpc_C_OpenSession(CallState * cs)
 			}
 		}
 		if (i == PKCS11PROXY_MAX_SESSION_COUNT) {
+			pkcs11_module->C_CloseSession(session);
 			_ret = CKR_SESSION_COUNT; goto _cleanup;
 		}
 	}
@@ -1358,7 +1400,18 @@ static CK_RV rpc_C_GetAttributeValue(CallState * cs)
 	IN_ULONG(session);
 	IN_ULONG(object);
 	IN_ATTRIBUTE_BUFFER(template, count);
+	if (count > PKCS11PROXY_MAX_MESSAGE / sizeof(CK_ULONG)) {
+		_ret = PARSE_ERROR; goto _cleanup;
+	}
+	CK_ULONG *capacity = call_alloc(cs, count * sizeof(*capacity));
+	if (!capacity) { _ret = CKR_DEVICE_MEMORY; goto _cleanup; }
+	for (CK_ULONG i = 0; i < count; ++i)
+		capacity[i] = template[i].ulValueLen;
 	PROCESS_CALL((session, object, template, count));
+	for (CK_ULONG i = 0; i < count; ++i) {
+		if (template[i].ulValueLen > capacity[i])
+			template[i].pValue = NULL;
+	}
 	OUT_ATTRIBUTE_ARRAY(template, count);
 	END_CALL;
 }
@@ -2200,6 +2253,8 @@ static int write_all(CallState *cs, void *data, size_t len)
 		else
                         r = send(cs->sock, data, len, MSG_NOSIGNAL);
 
+		if (r == 0)
+			return 0;
 		if (r == -1) {
 			if (errno == EPIPE) {
 				/* Connection closed from client */
@@ -2268,7 +2323,7 @@ static void run_dispatch_loop(CallState *cs)
 
 		/* Calculate the number of bytes */
 		len = egg_buffer_decode_uint32(buf);
-		if (len >= 0x0FFFFFFF) {
+		if (!len || len > PKCS11PROXY_MAX_MESSAGE) {
 			gck_rpc_warn
 			    ("invalid message size from module: %u bytes", len);
 			break;
@@ -2309,15 +2364,22 @@ static void *run_dispatch_thread(void *arg)
 	CallState *cs = arg;
 	assert(cs->sock != -1);
 
-	if (_install_dispatch_syscall_filter((cs->tls != NULL)))
-		return NULL;
-
-	run_dispatch_loop(cs);
+	GckRpcTlsPskState connection = {0};
+	if (cs->tls) {
+		connection.ssl_ctx = cs->tls->ssl_ctx;
+		connection.type = cs->tls->type;
+		cs->tls = &connection;
+	}
+	if (!_install_dispatch_syscall_filter(cs->tls != NULL))
+		run_dispatch_loop(cs);
+	SSL_free(connection.ssl);
+	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
 
 	/* The thread closes the socket and marks as done */
 	assert(cs->sock != -1);
 	close(cs->sock);
 	cs->sock = -1;
+	pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 
 	return NULL;
 }
@@ -2339,8 +2401,14 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 	int error;
 	socklen_t addrlen;
 	int new_fd;
+	unsigned int active = 0;
 
-	assert(pkcs11_socket != -1);
+	addrlen = sizeof(addr);
+	new_fd = accept(pkcs11_socket, (struct sockaddr *)&addr, &addrlen);
+	if (new_fd < 0) {
+		gck_rpc_warn("cannot accept pkcs11 connection: %s", strerror(errno));
+		return;
+	}
 
 	/* Cleanup any completed dispatch threads */
 	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
@@ -2351,15 +2419,14 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 			*here = ds->next;
 			free(ds);
 		} else {
+			active++;
 			here = &ds->next;
 		}
 	}
 
-	addrlen = sizeof(addr);
-	new_fd = accept(pkcs11_socket, (struct sockaddr *)&addr, &addrlen);
-	if (new_fd < 0) {
-		gck_rpc_warn("cannot accept pkcs11 connection: %s",
-			     strerror(errno));
+	if (active >= PKCS11PROXY_MAX_CONNECTIONS) {
+		close(new_fd);
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 
@@ -2367,6 +2434,7 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 	if (ds == NULL) {
 		gck_rpc_warn("out of memory");
 		close(new_fd);
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 
@@ -2383,6 +2451,7 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 		gck_rpc_warn("couldn't start thread: %s", strerror(errno));
 		close(new_fd);
 		free(ds);
+		pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 		return;
 	}
 
@@ -2391,16 +2460,29 @@ void gck_rpc_layer_accept(GckRpcTlsPskState *tls)
 	pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 }
 
+static int inetd_transfer(CallState *cs, void *data, size_t len, int writing)
+{
+	unsigned char *pos = data;
+	while (len) {
+		ssize_t n = writing ? write(cs->sock, pos, len) : read(cs->sock, pos, len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return 0;
+		pos += n;
+		len -= n;
+	}
+	return 1;
+}
+
 static int _inetd_read(CallState *cs, void *data, size_t len)
 {
-	assert(cs->sock >= 0);
-	return read(cs->sock, data, len);
+	return inetd_transfer(cs, data, len, 0);
 }
 
 static int _inetd_write(CallState *cs, void *data, size_t len)
 {
-	assert(cs->sock >= 0);
-	return write(cs->sock, data, len);
+	return inetd_transfer(cs, data, len, 1);
 }
 
 void gck_rpc_layer_inetd(CK_FUNCTION_LIST_PTR module)
@@ -2579,9 +2661,12 @@ int gck_rpc_layer_initialize(const char *prefix, CK_FUNCTION_LIST_PTR module)
 		}
 
 		addr.sun_family = AF_UNIX;
+		if (strlen(pkcs11_socket_path) >= sizeof(addr.sun_path)) {
+			close(sock);
+			return -1;
+		}
+		memcpy(addr.sun_path, pkcs11_socket_path, strlen(pkcs11_socket_path) + 1);
 		unlink(pkcs11_socket_path);
-		strncpy(addr.sun_path, pkcs11_socket_path,
-			sizeof(addr.sun_path));
 
 		if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 			gck_rpc_warn("couldn't bind to pkcs11 socket: %s: %s",
@@ -2626,24 +2711,20 @@ void gck_rpc_layer_uninitialize(void)
 
 	/* Stop all of the dispatch threads */
 	pthread_mutex_lock(&pkcs11_dispatchers_mutex);
-	for (ds = pkcs11_dispatchers; ds; ds = next) {
-		CallState *c = &ds->cs;
-		next = ds->next;
-
-		/* Forcibly shutdown the connection */
-		if (c && c->sock != -1)
-			if (shutdown(c->sock, SHUT_RDWR) == 0)
-				c->sock = -1;
-
-		pthread_join(ds->thread, NULL);
-
-		/* This is always closed by dispatch thread */
-		if (c)
-			assert(c->sock == -1);
-		free(ds);
+	ds = pkcs11_dispatchers;
+	pkcs11_dispatchers = NULL;
+	for (next = ds; next; next = next->next) {
+		if (next->cs.sock != -1)
+			shutdown(next->cs.sock, SHUT_RDWR);
 	}
 	pthread_mutex_unlock(&pkcs11_dispatchers_mutex);
 
+	while (ds) {
+		next = ds->next;
+		pthread_join(ds->thread, NULL);
+		free(ds);
+		ds = next;
+	}
 	pkcs11_module = NULL;
 }
 

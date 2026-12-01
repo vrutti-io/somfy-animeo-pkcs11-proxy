@@ -9,56 +9,29 @@
  * The code may be used by anyone for any purpose, and can serve as a
  * starting point for developing applications using mode 2 seccomp.
  */
+#include "config.h"
+#if defined(SECCOMP) && defined(DEBUG_SECCOMP)
 #include "syscall-reporter.h"
 #include "syscall-names.h"
 
-const char * const msg_needed = "Looks like you also need syscall: ";
-
-/* Since "sprintf" is technically not signal-safe, reimplement %d here. */
-static void write_uint(char *buf, unsigned int val)
+static void reporter(int nr, siginfo_t *info, void *context)
 {
-	int width = 0;
-	unsigned int tens;
-
-	if (val == 0) {
-		strcpy(buf, "0");
+	if (!info || info->si_code != SYS_SECCOMP)
 		return;
-	}
-	for (tens = val; tens; tens /= 10)
-		++ width;
-	buf[width] = '\0';
-	for (tens = val; tens; tens /= 10)
-		buf[--width] = '0' + (tens % 10);
-}
-
-static void reporter(int nr, siginfo_t *info, void *void_context)
-{
-#ifdef SECCOMP
-	char buf[128];
-	ucontext_t *ctx = (ucontext_t *)(void_context);
-	unsigned int syscall;
-	if (info->si_code != SYS_SECCOMP)
-		return;
-	if (!ctx)
-		return;
-	syscall = ctx->uc_mcontext.gregs[REG_SYSCALL];
-	strcpy(buf, msg_needed);
-	if (syscall < sizeof(syscall_names)) {
-		strcat(buf, syscall_names[syscall]);
-		strcat(buf, "(");
-	}
-	write_uint(buf + strlen(buf), syscall);
-	if (syscall < sizeof(syscall_names))
-		strcat(buf, ")");
-	strcat(buf, "\n");
-	write(STDERR_FILENO, buf, strlen(buf));
+	unsigned int id = info->si_syscall;
+	const char *name = "unknown";
+	if (id < sizeof(syscall_names) / sizeof(syscall_names[0]) && syscall_names[id])
+		name = syscall_names[id];
+	size_t len = 0;
+	while (name[len])
+		++len;
+	write(STDERR_FILENO, name, len);
+	write(STDERR_FILENO, "\n", 1);
 	_exit(1);
-#endif
 }
 
 int install_syscall_reporter(void)
 {
-#ifdef SECCOMP
 	struct sigaction act;
 	sigset_t mask;
 	memset(&act, 0, sizeof(act));
@@ -75,6 +48,6 @@ int install_syscall_reporter(void)
 		perror("sigprocmask");
 		return -1;
 	}
-#endif
 	return 0;
 }
+#endif

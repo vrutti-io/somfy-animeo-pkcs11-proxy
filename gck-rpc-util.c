@@ -41,7 +41,7 @@ static void do_log(const char *pref, const char *msg, va_list va)
 	}
 
 	vsnprintf(buffer + len, sizeof(buffer) - len, msg, va);
-	gck_rpc_log(buffer);
+	gck_rpc_log("%s", buffer);
 }
 
 void gck_rpc_warn(const char *msg, ...)
@@ -82,7 +82,7 @@ gck_rpc_mechanism_list_purge(CK_MECHANISM_TYPE_PTR mechs, CK_ULONG * n_mechs)
 
 			/* Remove the mechanism from the list */
 			memmove(&mechs[i], &mechs[i + 1],
-				(*n_mechs - i) * sizeof(CK_MECHANISM_TYPE));
+				(*n_mechs - i - 1) * sizeof(CK_MECHANISM_TYPE));
 
 			--(*n_mechs);
 			--i;
@@ -94,7 +94,6 @@ int gck_rpc_mechanism_has_sane_parameters(CK_MECHANISM_TYPE type)
 {
 	/* This list is incomplete */
 	switch (type) {
-	case CKM_RSA_PKCS_OAEP:
 	case CKM_RSA_PKCS_PSS:
 		return 1;
 	default:

@@ -279,7 +279,9 @@ gck_rpc_message_write_attribute_array(GckRpcMessage * msg,
 		if (validity) {
 			egg_buffer_add_uint32(&msg->buffer, attr->ulValueLen);
 			if (gck_rpc_has_bad_sized_ulong_parameter(attr)) {
-				uint64_t val = *(CK_ULONG *)attr->pValue;
+				CK_ULONG native;
+				memcpy(&native, attr->pValue, sizeof(native));
+				uint64_t val = native;
 
 				egg_buffer_add_byte_array (&msg->buffer, (unsigned char *)&val, sizeof (val));
 			} else

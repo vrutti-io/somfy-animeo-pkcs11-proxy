@@ -22,6 +22,7 @@
 */
 
 #include "config.h"
+#include <openssl/rand.h>
 
 #include "gck-rpc-layer.h"
 #include "gck-rpc-private.h"
@@ -262,6 +263,8 @@ static CK_RV call_write(CallState * cs, unsigned char *data, size_t len)
 		else
 			r = send(fd, (void *) data, len, 0);
 
+		if (r == 0)
+			return CKR_DEVICE_ERROR;
 		if (r == -1) {
 			if (errno == EPIPE) {
 				warning(("couldn't send data: daemon closed connection"));
@@ -442,23 +445,27 @@ static CK_RV call_connect(CallState * cs)
 			cs->tls = calloc(1, sizeof(GckRpcTlsPskState));
 			if (cs->tls == NULL) {
 				warning(("can't allocate memory for TLS-PSK"));
+				close(sock);
 				return CKR_HOST_MEMORY;
 			}
 
 			if (! gck_rpc_init_tls_psk(cs->tls, tls_psk_key_filename, NULL, GCK_RPC_TLS_PSK_CLIENT)) {
 				warning(("TLS-PSK initialization failed"));
+				close(sock);
 				return CKR_DEVICE_ERROR;
 			}
 
 			if (! gck_rpc_start_tls(cs->tls, sock)) {
 				gck_rpc_warn("failed starting TLS");
+				close(sock);
 				return CKR_DEVICE_ERROR;
 			}
 		}
 	} else {
 		addr.sun_family = AF_UNIX;
-		strncpy(addr.sun_path, pkcs11_socket_path,
-			sizeof(addr.sun_path));
+		if (strlen(pkcs11_socket_path) >= sizeof(addr.sun_path))
+			return CKR_ARGUMENTS_BAD;
+		memcpy(addr.sun_path, pkcs11_socket_path, strlen(pkcs11_socket_path) + 1);
 
 		sock = socket(AF_UNIX, SOCK_STREAM, 0);
 		if (sock < 0) {
@@ -503,8 +510,10 @@ static void call_destroy(void *value)
 		gck_rpc_message_free(cs->req);
 		gck_rpc_message_free(cs->resp);
 
-		if (cs->tls)
+		if (cs->tls) {
 			gck_rpc_close_tls(cs->tls);
+			free(cs->tls);
+		}
 
 		free(cs);
 
@@ -542,7 +551,7 @@ static CK_RV call_lookup(CallState ** ret)
 		/* Try to connect the call */
 		rv = call_connect(cs);
 		if (rv != CKR_OK) {
-			free(cs);
+			call_destroy(cs);
 			return rv;
 		}
 	}
@@ -634,6 +643,10 @@ static CK_RV call_send_recv(CallState * cs)
 		goto cleanup;
 
 	len = egg_buffer_decode_uint32(buf);
+	if (!len || len > PKCS11PROXY_MAX_MESSAGE) {
+		ret = CKR_DEVICE_ERROR;
+		goto cleanup;
+	}
 	if (!egg_buffer_reserve(&resp->buffer, len + resp->buffer.len)) {
 		warning(("couldn't allocate %u byte response area: out of memory", len));
 		ret = CKR_HOST_MEMORY;
@@ -645,8 +658,10 @@ static CK_RV call_send_recv(CallState * cs)
 		goto cleanup;
 
 	egg_buffer_add_empty(&resp->buffer, len);
-	if (!gck_rpc_message_parse(resp, GCK_RPC_RESPONSE))
+	if (!gck_rpc_message_parse(resp, GCK_RPC_RESPONSE)) {
+		ret = CKR_DEVICE_ERROR;
 		goto cleanup;
+	}
 
 	debug(("received response from daemon"));
 
@@ -877,7 +892,9 @@ proto_read_attribute_array(GckRpcMessage * msg, CK_ATTRIBUTE_PTR arr,
 					    sizeof(CK_ULONG) != sizeof(uint64_t) &&
 					    gck_rpc_has_ulong_parameter(attr->type)) {
 						attrlen = sizeof(CK_ULONG);
-						a = *(uint64_t *) attrval;
+						uint64_t wide;
+						memcpy(&wide, attrval, sizeof(wide));
+						a = (CK_ULONG)wide;
 						attrval = (unsigned char *)&a;
 					}
 					attr->ulValueLen = attrlen;
@@ -992,6 +1009,9 @@ proto_read_ulong_array(GckRpcMessage * msg, CK_ULONG_PTR arr,
 
 	if (max < num)
 		return CKR_BUFFER_TOO_SMALL;
+	if (msg->parsed > msg->buffer.len ||
+	    num > (msg->buffer.len - msg->parsed) / sizeof(uint64_t))
+		return PARSE_ERROR;
 
 	/* We need to go ahead and read everything in all cases */
 	for (i = 0; i < num; ++i) {
@@ -1387,8 +1407,10 @@ static CK_RV rpc_C_Initialize(CK_VOID_PTR init_args)
 		}
 	}
 
-	srand(time(NULL) ^ pid);
-	pkcs11_app_id = (uint64_t) rand() << 32 | rand();
+	if (RAND_bytes((unsigned char *)&pkcs11_app_id, sizeof(pkcs11_app_id)) != 1) {
+		ret = CKR_DEVICE_ERROR;
+		goto done;
+	}
 
 	/* Call through and initialize the daemon */
 	ret = call_lookup(&cs);
