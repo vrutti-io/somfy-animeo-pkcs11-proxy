@@ -2,12 +2,13 @@
 #ifndef GCKRPC_TLS_PSK_H_
 #define GCKRPC_TLS_PSK_H_
 
+#include <sys/param.h>
 #include "openssl/bio.h"
 #include "openssl/ssl.h"
 #include "openssl/err.h"
 
-#if OPENSSL_VERSION_NUMBER < 0x10000000
-# error "OpenSSL version >= 1.0.0 required"
+#if OPENSSL_VERSION_NUMBER < 0x30000000
+# error "OpenSSL version >= 3.0 required"
 #endif
 
 enum gck_rpc_tls_psk_caller {
@@ -17,6 +18,8 @@ enum gck_rpc_tls_psk_caller {
 
 typedef struct {
 	int initialized;
+	char identity[128];
+	char key_filename[MAXPATHLEN];
 	SSL_CTX *ssl_ctx;
 	BIO *bio;
 	SSL *ssl;

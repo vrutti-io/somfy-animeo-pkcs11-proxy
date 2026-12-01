@@ -35,10 +35,6 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-/* TLS pre-shared key */
-static char tls_psk_identity[128] = { 0, };
-static char tls_psk_key_filename[MAXPATHLEN] = { 0, };
-
 /* -----------------------------------------------------------------------------
  * LOGGING and DEBUGGING
  */
@@ -100,8 +96,8 @@ _tls_psk_decode_key(const char *identity, const char *hexkey, unsigned char *psk
 	while (*hexkey && (psk_len < max_psk_len)) {
 		/* decode first half of byte, check for errors */
 		if ((i = _tls_psk_to_hex(*hexkey)) < 0) {
-			warning(("bad TLS-PSK '%.100s' hex char at position %i (%c)",
-				 identity, psk_len + 1, *hexkey));
+			warning(("bad TLS-PSK '%.100s' hex char at position %i",
+				 identity, psk_len + 1));
 			return 0;
 		}
 		*psk = i << 4;
@@ -109,8 +105,8 @@ _tls_psk_decode_key(const char *identity, const char *hexkey, unsigned char *psk
 
 		/* decode second half of byte, check for errors */
 		if ((i = _tls_psk_to_hex(*hexkey)) < 0) {
-		        warning(("bad TLS-PSK '%.100s' hex char at position %i (%c)",
-				 identity, psk_len + 1, *hexkey));
+		        warning(("bad TLS-PSK '%.100s' hex char at position %i",
+				 identity, psk_len + 1));
 			return 0;
 		}
 		*psk |= i;
@@ -136,7 +132,7 @@ _tls_psk_decode_key(const char *identity, const char *hexkey, unsigned char *psk
  * Reading one byte at a time is perhaps not optimal from a performance
  * standpoint, but the kernel will surely have pre-buffered the data anyways.
  */
-int _fgets(char *buf, unsigned int len, const int fd)
+static int read_psk_line(char *buf, unsigned int len, const int fd)
 {
 	int bytes;
 
@@ -173,19 +169,20 @@ int _fgets(char *buf, unsigned int len, const int fd)
  * Returns the number of bytes put in psk, or 0 on failure.
  */
 static unsigned int
-_tls_psk_server_cb(SSL *ssl, const char *identity,
+read_psk(SSL *ssl, const char *identity, char *selected, size_t selected_len,
 		   unsigned char *psk, unsigned int max_psk_len)
 {
+	const GckRpcTlsPskState *config = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
 	char line[1024], *hexkey;
 	unsigned int psk_len;
-	int i, fd;
+	int fd;
 
 	debug(("Initializing TLS-PSK with keyfile '%.100s', identity '%.100s'",
-	       tls_psk_key_filename, identity));
+	       config->key_filename, identity ? identity : ""));
 
-	if ((fd = open(tls_psk_key_filename, O_RDONLY | O_CLOEXEC)) < 0) {
+	if ((fd = open(config->key_filename, O_RDONLY | O_CLOEXEC)) < 0) {
 		gck_rpc_warn("can't open TLS-PSK keyfile '%.100s' for reading : %s",
-			     tls_psk_key_filename, strerror(errno));
+			     config->key_filename, strerror(errno));
 		return 0;
 	}
 
@@ -196,7 +193,7 @@ _tls_psk_server_cb(SSL *ssl, const char *identity,
 	*/
 	psk_len = 0;
 
-	while (_fgets(line, sizeof(line) - 1, fd) > 0) {
+	while (read_psk_line(line, sizeof(line) - 1, fd) > 0) {
 		/* Find first colon and replace it with NULL */
 		hexkey = strchr(line, ':');
 		if (! hexkey)
@@ -204,25 +201,37 @@ _tls_psk_server_cb(SSL *ssl, const char *identity,
 		*hexkey = 0;
 		hexkey++;
 
-		/* Remove newline(s) at the end */
-		for (i = strlen(hexkey) - 1; i && (hexkey[i] == '\n' || hexkey[i] == '\r'); i--)
-			hexkey[i] = 0;
+		hexkey[strcspn(hexkey, "\r\n")] = 0;
 
-		if (identity == NULL || ! identity[0] || ! strcmp(line, identity)) {
+		if (line[0] && (!identity || !strcmp(line, identity))) {
+			if (selected) {
+				if (strlen(line) >= selected_len)
+					break;
+				memcpy(selected, line, strlen(line) + 1);
+			}
 			/* If the line starts with identity: or identity is not provided, parse this line. */
 			psk_len = _tls_psk_decode_key(line, hexkey, psk, max_psk_len);
 			if (psk_len)
 				debug(("Loaded TLS-PSK '%.100s' from keyfile '%.100s'",
-				       line, tls_psk_key_filename));
+				       line, config->key_filename));
 			else
 				warning(("Failed loading TLS-PSK '%.100s' from keyfile '%.100s'",
-					 line, tls_psk_key_filename));
+					 line, config->key_filename));
 			break;
 		}
 	}
+	OPENSSL_cleanse(line, sizeof(line));
 	close(fd);
 
 	return psk_len;
+}
+
+static unsigned int
+_tls_psk_server_cb(SSL *ssl, const char *identity, unsigned char *psk, unsigned int max_len)
+{
+	if (!identity || !identity[0])
+		return 0;
+	return read_psk(ssl, identity, NULL, 0, psk, max_len);
 }
 
 /* Client side TLS-PSK initialization callback. Indicate to OpenSSL what identity to
@@ -235,11 +244,9 @@ _tls_psk_client_cb(SSL *ssl, const char *hint,
 		   char *identity, unsigned int max_identity_len,
 		   unsigned char *psk, unsigned int max_psk_len)
 {
-	/* Client tells server which identity it wants to use in ClientKeyExchange */
-	snprintf(identity, max_identity_len, "%s", tls_psk_identity);
-
-	/* We currently just discard the hint sent to us by the server */
-	return _tls_psk_server_cb(ssl, identity, psk, max_psk_len);
+	const GckRpcTlsPskState *config = SSL_CTX_get_app_data(SSL_get_SSL_CTX(ssl));
+	return read_psk(ssl, config->identity[0] ? config->identity : NULL,
+			identity, max_identity_len, psk, max_psk_len);
 }
 
 
@@ -258,14 +265,11 @@ gck_rpc_init_tls_psk(GckRpcTlsPskState *state, const char *key_filename,
 		return 0;
 	}
 
-	/* Global OpenSSL initialization */
-	SSL_load_error_strings();
-	SSL_library_init();
-	OpenSSL_add_ssl_algorithms();
+	if (!key_filename || strlen(key_filename) >= sizeof(state->key_filename) ||
+	    (identity && strlen(identity) >= sizeof(state->identity)))
+		return 0;
 
-	assert(caller == GCK_RPC_TLS_PSK_CLIENT || caller == GCK_RPC_TLS_PSK_SERVER);
-
-	state->ssl_ctx = SSL_CTX_new(TLSv1_2_method());
+	state->ssl_ctx = SSL_CTX_new(TLS_method());
 
 	if (state->ssl_ctx == NULL) {
 		gck_rpc_warn("can't initialize SSL_CTX");
@@ -282,10 +286,15 @@ gck_rpc_init_tls_psk(GckRpcTlsPskState *state, const char *key_filename,
 	SSL_CTX_set_options(state->ssl_ctx, SSL_OP_NO_COMPRESSION);
 
 	/* Specify ciphers to use */
-	SSL_CTX_set_cipher_list(state->ssl_ctx, tls_psk_ciphers);
-
-	snprintf(tls_psk_key_filename, sizeof(tls_psk_key_filename), "%s", key_filename);
-	snprintf(tls_psk_identity, sizeof(tls_psk_identity), "%s", identity ? identity : "");
+	if (!SSL_CTX_set_min_proto_version(state->ssl_ctx, TLS1_2_VERSION) ||
+	    !SSL_CTX_set_cipher_list(state->ssl_ctx, tls_psk_ciphers) ||
+	    !SSL_CTX_set_dh_auto(state->ssl_ctx, 1) ||
+	    !SSL_CTX_set_app_data(state->ssl_ctx, state)) {
+		gck_rpc_close_tls(state);
+		return 0;
+	}
+	snprintf(state->key_filename, sizeof(state->key_filename), "%s", key_filename);
+	snprintf(state->identity, sizeof(state->identity), "%s", identity ? identity : "");
 
 	state->type = caller;
 	state->initialized = 1;
