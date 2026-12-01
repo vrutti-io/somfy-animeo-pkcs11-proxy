@@ -7,6 +7,18 @@ and the integration visible at firmware-builder revision 6013db4. Release
 approval also requires the board image, installed provider and signed firmware
 artifact.
 
+Update: runtime base (1 December 2026)
+--------------------------------------
+
+The first board start failed. The host provider /usr/lib/libcryptoauth.so.3
+requires GLIBC_2.38, and the torizon/debian:4 (Debian 12) runtime has glibc
+2.36, so pkcs11-daemon could not load it. Both Dockerfile stages now use
+debian:trixie-slim (Debian 13, glibc 2.41), pinned by digest. Toradex
+publishes no Debian 13 container, so the image creates the torizon user
+(UID 1000) and the i2cdev group (GID 51) with the Torizon OS IDs. The scan
+results under "Scan and release evidence" were taken on the Debian 12 image;
+re-run them for this image before release.
+
 Deployment findings
 -------------------
 
