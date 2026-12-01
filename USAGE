@@ -33,6 +33,33 @@ slots: Slot 0           SoftHSM
   other flags=0x40 serial num  :  1
 
 
+Same-board container deployment
+===============================
+
+Build the image from this checkout for the Verdin board::
+
+    docker buildx build --platform linux/arm64 --pull --no-cache --load -t pkcs11-proxy .
+
+The default daemon endpoint is /run/pkcs11/socket.pkcs11. Share /run/pkcs11
+through a dedicated volume with the authorized application. The daemon takes
+a directory and the client appends .pkcs11 to its configured prefix::
+
+    PKCS11_DAEMON_SOCKET=/run/pkcs11
+    PKCS11_PROXY_SOCKET=/run/pkcs11/socket
+
+Use the same torizon UID for the client or provision directory and socket
+permissions for a dedicated group. The daemon needs write access to the socket
+directory; the client can mount the volume read-only. Omit host port publishing.
+Run with a read-only root filesystem, all capabilities dropped, and
+no-new-privileges. Grant the daemon the board's actual I2C device and its
+numeric group. Mount the approved host module at /usr/lib/libcryptoauth.so.3
+and its configuration at the paths used by the board. A different module path
+can be passed to pkcs11-daemon. Confirm hardware signing on the intended BSP.
+
+The image also contains /usr/local/lib/libpkcs11-proxy.so for the application.
+Build the client and daemon from the same reviewed checkout. A build that
+clones SUNET master will continue to ship the original implementation.
+
 IPv6 and DNS
 ============
 
@@ -61,6 +88,10 @@ proxy using OpenSSL TLS-PSK (pre-shared key). The PSK is read from a file
 that usees the GnuTLS psktool format. This format includes PSK identity
 as well as key.
 
+Use a randomly generated key for each client and restrict read access to the
+client and daemon accounts. Provision the key file over a trusted channel.
+Both endpoints require OpenSSL 3 and compatible PSK ciphers.
+
 Currently, there is no way to specify the identity to use on the client
 side (client tells server what identity should be used), and the first
 identity found in the PSK file is used. The server side will correctly
@@ -68,8 +99,8 @@ look up the identity requested by the client in it's PSK file, so it is
 possible to have one unique PSK identity and key per PKCS11 client, and
 have all the identitys and keys in the PSK file for the PKCS11 daemon.
 
-$ cat test.psk
-test:e9622c85018998993fcc16f5ce9c15e9
+$ umask 077
+$ printf 'test:%s\n' "$(openssl rand -hex 32)" > test.psk
 $ PKCS11_PROXY_TLS_PSK_FILE="test.psk" \
   PKCS11_DAEMON_SOCKET="tls://server.example.com:2345" \
   pkcs11-daemon /usr/lib/libsofthsm.so
